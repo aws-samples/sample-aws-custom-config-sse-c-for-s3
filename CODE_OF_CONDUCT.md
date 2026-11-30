@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Code of Conduct
 
 ## Our pledge
@@ -39,3 +40,9 @@ circumstances.
 ## Attribution
 
 This Code of Conduct is adapted from the Contributor Covenant, version 1.4.
+=======
+## Code of Conduct
+This project has adopted the [Amazon Open Source Code of Conduct](https://aws.github.io/code-of-conduct).
+For more information see the [Code of Conduct FAQ](https://aws.github.io/code-of-conduct-faq) or contact
+opensource-codeofconduct@amazon.com with any additional questions or comments.
+>>>>>>> 99a83947e6a4b4197df73f4ca31e4c82ef63b0e4
