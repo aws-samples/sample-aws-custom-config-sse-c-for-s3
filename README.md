@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Custom AWS Config Rule for SSE-C Detection on Amazon S3
 
 This repository contains a CloudFormation reference implementation that deploys a custom AWS Config rule to detect Amazon S3 buckets where SSE-C (Server-Side Encryption with Customer-Provided Keys) is not blocked. Buckets that allow SSE-C writes are at risk of SSE-C ransomware abuse if credentials with `s3:PutObject` permission are compromised.
@@ -89,15 +88,6 @@ aws cloudformation delete-stack --stack-name sse-c-detection
 ```
 
 If you deployed with `SetupConfigRecorder=yes`, empty the Config delivery buckets before deleting the stack.
-=======
-## My Project
-
-TODO: Fill this README out!
-
-Be sure to:
-
-* Change the title in this README
-* Edit your repository description on GitHub
 
 ## Security
 
@@ -106,5 +96,3 @@ See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more inform
 ## License
 
 This library is licensed under the MIT-0 License. See the LICENSE file.
-
->>>>>>> 99a83947e6a4b4197df73f4ca31e4c82ef63b0e4
