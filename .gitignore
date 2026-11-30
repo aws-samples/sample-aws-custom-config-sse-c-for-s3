@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Lambda layer build artifacts
+python/
+*.zip
+layer/
+boto3-layer/
+
+# AWS / local credentials — never commit
+.aws/
+*.pem
+*.key
+credentials
+config
+
+# CloudFormation packaged output
+packaged-template.yaml
+packaged.yaml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Logs and temp
+*.log
+tmp/
+.tmp/

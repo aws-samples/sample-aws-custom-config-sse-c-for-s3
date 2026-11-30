@@ -1,0 +1,34 @@
+# ASH / cfn-guard suppressions for known false positives and accepted risks.
+# Each entry documents why the finding does not apply to this project.
+
+suppressions:
+  - rule_id: CW_LOGGROUP_RETENTION_PERIOD_CHECK
+    file: template.yaml
+    reason: >
+      False positive. RetentionInDays IS set on ConfigRuleLambdaLogGroup via the
+      LogRetentionDays parameter (default 30, AllowedValues constrained to valid
+      retention periods). cfn-guard cannot resolve the !Ref at scan time and reports
+      the property as missing. The deployed log group always has a valid retention.
+
+  - rule_id: LAMBDA_CONCURRENCY_CHECK
+    file: template.yaml
+    reason: >
+      False positive. ReservedConcurrentExecutions IS configured via an Fn::If on the
+      ReservedConcurrency parameter (default 5). cfn-guard cannot evaluate the intrinsic
+      function and reports it as a non-integer map. At deploy time it resolves to a valid
+      integer, or is intentionally omitted only when explicitly set to 0 for low-quota accounts.
+
+  - rule_id: LAMBDA_INSIDE_VPC
+    file: template.yaml
+    reason: >
+      Accepted risk / not applicable. This AWS Config evaluation Lambda only calls AWS
+      control-plane APIs (s3:GetEncryptionConfiguration, iam:ListUsers, config:PutEvaluations).
+      It processes no customer data over the network and needs no VPC-internal resources.
+      Attaching a VPC would add NAT Gateway / VPC endpoint cost and operational complexity
+      with no security benefit.
+
+  - rule_id: CONFIG_RULE_FOR_ENCRYPTED_VOLUMES_DISABLED
+    file: template.yaml
+    reason: >
+      False positive. This is a custom AWS Config rule for detecting SSE-C on S3 buckets,
+      not the managed encrypted-volumes rule the scanner pattern-matches against.

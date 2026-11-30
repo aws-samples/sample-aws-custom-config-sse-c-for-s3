@@ -1,0 +1,598 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Custom AWS Config rule that checks if SSE-C is blocked on S3 buckets.
+  Flags buckets where the bucket-level SSE-C disable setting is not active.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Email address to receive alerts when a bucket is found with SSE-C not blocked (NON_COMPLIANT).
+      You will receive a confirmation email after deployment — you must click the link to activate alerts.
+      Leave empty if you prefer to add subscribers manually later.
+
+  ConfigRuleName:
+    Type: String
+    Default: s3-sse-c-blocked-check
+    Description: Name for the custom Config rule.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: CloudWatch Logs retention in days.
+
+  SetupConfigRecorder:
+    Type: String
+    Default: "no"
+    AllowedValues: ["yes", "no"]
+    Description: >
+      Set to "yes" if AWS Config recorder is NOT already enabled in this account/region.
+      This will create a Config recorder, delivery channel, and delivery S3 bucket.
+      Set to "no" (default) if Config is already running — the template will skip recorder setup.
+
+  Boto3LayerArn:
+    Type: String
+    Default: ""
+    Description: >
+      ARN of a Lambda layer containing boto3 >= 1.35.0 (required to parse the
+      BlockedEncryptionTypes response field introduced in November 2025). The Lambda
+      runtime's built-in boto3 may be too old. Build the layer with:
+      pip install boto3 -t python/ && zip -r layer.zip python/ && aws lambda publish-layer-version.
+      Leave empty only if your Lambda runtime already bundles a boto3 version that supports BlockedEncryptionTypes.
+
+  ReservedConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: >
+      Reserved concurrent executions for the Config rule Lambda. A non-zero value caps the
+      function's blast radius (recommended). Set to 0 only in accounts with a very low Lambda
+      concurrency quota where reserving concurrency would drop the unreserved pool below the
+      account minimum.
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+  CreateRecorder: !Equals [!Ref SetupConfigRecorder, "yes"]
+  HasBoto3Layer: !Not [!Equals [!Ref Boto3LayerArn, ""]]
+  HasReservedConcurrency: !Not [!Equals [!Ref ReservedConcurrency, 0]]
+
+Resources:
+
+  # --- KMS Key for encryption ---
+
+  EncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: KMS key for encrypting SNS topic and CloudWatch Logs in the SSE-C detection stack
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowKeyAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:UpdateAlias
+              - kms:CreateGrant
+              - kms:DescribeKey
+              - kms:EnableKey
+              - kms:EnableKeyRotation
+              - kms:ListGrants
+              - kms:ListKeyPolicies
+              - kms:ListResourceTags
+              - kms:PutKeyPolicy
+              - kms:UpdateKeyDescription
+              - kms:RevokeGrant
+              - kms:DisableKey
+              - kms:DisableKeyRotation
+              - kms:GetKeyPolicy
+              - kms:GetKeyRotationStatus
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"
+          - Sid: AllowSNSUseOfKey
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: "*"
+          - Sid: AllowCloudWatchLogsUseOfKey
+            Effect: Allow
+            Principal:
+              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              ArnLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ConfigRuleName}-lambda"
+          - Sid: AllowEventBridgeUseOfKey
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: "*"
+
+  EncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ConfigRuleName}-key"
+      TargetKeyId: !Ref EncryptionKey
+
+  # --- AWS Config Recorder (conditional — only created if SetupConfigRecorder=yes) ---
+
+  ConfigAccessLogsBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateRecorder
+    Properties:
+      BucketName: !Sub "config-delivery-${AWS::AccountId}-${AWS::Region}-logs"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAccessLogs
+            Status: Enabled
+            ExpirationInDays: 90
+
+  ConfigAccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateRecorder
+    Properties:
+      Bucket: !Ref ConfigAccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ServerAccessLogging
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "arn:aws:s3:::${ConfigAccessLogsBucket}/*"
+          - Sid: DenyNonSecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${ConfigAccessLogsBucket}"
+              - !Sub "arn:aws:s3:::${ConfigAccessLogsBucket}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ConfigDeliveryBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateRecorder
+    Properties:
+      BucketName: !Sub "config-delivery-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt EncryptionKey.Arn
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref ConfigAccessLogsBucket
+        LogFilePrefix: config-delivery-access-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldSnapshots
+            Status: Enabled
+            ExpirationInDays: 90
+
+  ConfigDeliveryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateRecorder
+    Properties:
+      Bucket: !Ref ConfigDeliveryBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowConfigBucketCheck
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !Sub "arn:aws:s3:::${ConfigDeliveryBucket}"
+          - Sid: AllowConfigWrite
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "arn:aws:s3:::${ConfigDeliveryBucket}/AWSLogs/${AWS::AccountId}/Config/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: DenyNonSecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:aws:s3:::${ConfigDeliveryBucket}"
+              - !Sub "arn:aws:s3:::${ConfigDeliveryBucket}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: CreateRecorder
+    Properties:
+      Name: default
+      RoleARN: !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig"
+      RecordingGroup:
+        AllSupported: false
+        IncludeGlobalResourceTypes: false
+        ResourceTypes:
+          - AWS::S3::Bucket
+
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: CreateRecorder
+    DependsOn: ConfigDeliveryBucketPolicy
+    Properties:
+      S3BucketName: !Ref ConfigDeliveryBucket
+
+  # --- Dead Letter Queue for Lambda ---
+
+  LambdaDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ConfigRuleName}-dlq"
+      KmsMasterKeyId: !Ref EncryptionKey
+      MessageRetentionPeriod: 1209600
+
+  # --- Lambda IAM Policy (managed, not inline) ---
+
+  ConfigRuleLambdaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ConfigRuleName}-lambda-policy"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logging
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ConfigRuleName}-lambda:*"
+          - Sid: ReadBucketEncryption
+            Effect: Allow
+            Action:
+              - s3:GetEncryptionConfiguration
+            Resource: "arn:aws:s3:::*"
+          - Sid: ListIAMUsers
+            Effect: Allow
+            Action:
+              - iam:ListUsers
+            Resource: "*"
+          - Sid: ConfigEvaluations
+            Effect: Allow
+            Action:
+              - config:PutEvaluations
+              - config:ListDiscoveredResources
+            Resource: "*"
+          - Sid: DLQAccess
+            Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt LambdaDeadLetterQueue.Arn
+          - Sid: KMSDecrypt
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+            Resource: !GetAtt EncryptionKey.Arn
+
+  # --- Lambda Function ---
+
+  ConfigRuleLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref ConfigRuleLambdaPolicy
+
+  ConfigRuleLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ConfigRuleName}-lambda"
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt ConfigRuleLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      ReservedConcurrentExecutions: !If
+        - HasReservedConcurrency
+        - !Ref ReservedConcurrency
+        - !Ref "AWS::NoValue"
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Layers: !If
+        - HasBoto3Layer
+        - [!Ref Boto3LayerArn]
+        - !Ref "AWS::NoValue"
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          s3 = boto3.client("s3")
+          iam = boto3.client("iam")
+          config = boto3.client("config")
+
+
+          def handler(event, context):
+              invoking_event = json.loads(event["invokingEvent"])
+              result_token = event["resultToken"]
+
+              if invoking_event.get("messageType") == "ScheduledNotification":
+                  evaluations = evaluate_all_buckets()
+                  for i in range(0, len(evaluations), 100):
+                      config.put_evaluations(
+                          Evaluations=evaluations[i:i + 100],
+                          ResultToken=result_token,
+                      )
+                  return
+
+              configuration_item = invoking_event.get("configurationItem", {})
+              resource_type = configuration_item.get("resourceType", "")
+
+              if resource_type != "AWS::S3::Bucket":
+                  return
+
+              bucket_name = configuration_item.get("resourceName", "")
+
+              if configuration_item.get("configurationItemStatus") == "ResourceDeleted":
+                  compliance, annotation = "NOT_APPLICABLE", "Bucket has been deleted"
+              else:
+                  has_iam_users = check_iam_users_exist()
+                  compliance, annotation = evaluate_bucket(bucket_name, has_iam_users)
+
+              config.put_evaluations(
+                  Evaluations=[
+                      {
+                          "ComplianceResourceType": "AWS::S3::Bucket",
+                          "ComplianceResourceId": bucket_name,
+                          "ComplianceType": compliance,
+                          "Annotation": annotation,
+                          "OrderingTimestamp": configuration_item.get(
+                              "configurationItemCaptureTime",
+                              invoking_event.get("notificationCreationTime"),
+                          ),
+                      }
+                  ],
+                  ResultToken=result_token,
+              )
+
+
+          def check_iam_users_exist():
+              """Check if there are any IAM users in the account. Returns True/False."""
+              try:
+                  response = iam.list_users(MaxItems=1)
+                  return len(response.get("Users", [])) > 0
+              except Exception as e:
+                  logger.error(f"Error checking IAM users: {e}")
+                  return False
+
+
+          def evaluate_bucket(bucket_name, has_iam_users):
+              """
+              Evaluate a bucket for SSE-C risk.
+
+              Severity logic:
+              - SSE-C not blocked + IAM users exist = NON_COMPLIANT, HIGH
+              - SSE-C not blocked + no IAM users   = NON_COMPLIANT, LOW
+              - SSE-C blocked                      = COMPLIANT
+              """
+              try:
+                  response = s3.get_bucket_encryption(Bucket=bucket_name)
+                  rules = response.get("ServerSideEncryptionConfiguration", {}).get("Rules", [])
+
+                  for rule in rules:
+                      blocked = rule.get("BlockedEncryptionTypes", {})
+                      encryption_types = blocked.get("EncryptionType", [])
+                      if isinstance(encryption_types, str):
+                          encryption_types = [encryption_types]
+                      if "SSE-C" in encryption_types:
+                          return "COMPLIANT", "SSE-C is blocked on this bucket"
+
+                  # SSE-C is not blocked — determine severity
+                  if has_iam_users:
+                      return "NON_COMPLIANT", "HIGH - SSE-C is not blocked and IAM users exist in this account"
+                  else:
+                      return "NON_COMPLIANT", "LOW - SSE-C is not blocked on this bucket"
+
+              except s3.exceptions.NoSuchBucket:
+                  logger.info(f"Bucket {bucket_name} does not exist")
+                  return "NOT_APPLICABLE", "Bucket does not exist"
+
+              except Exception as e:
+                  logger.error(f"Error evaluating bucket {bucket_name}: {e}")
+                  return "NOT_APPLICABLE", "Unable to retrieve bucket encryption configuration"
+
+
+          def evaluate_all_buckets():
+              """Evaluate all S3 buckets for periodic scheduled evaluations."""
+              evaluations = []
+              has_iam_users = check_iam_users_exist()
+
+              try:
+                  paginator = config.get_paginator("list_discovered_resources")
+                  for page in paginator.paginate(resourceType="AWS::S3::Bucket"):
+                      for resource in page.get("resourceIdentifiers", []):
+                          bucket_name = resource["resourceName"]
+                          compliance, annotation = evaluate_bucket(bucket_name, has_iam_users)
+                          evaluations.append(
+                              {
+                                  "ComplianceResourceType": "AWS::S3::Bucket",
+                                  "ComplianceResourceId": bucket_name,
+                                  "ComplianceType": compliance,
+                                  "Annotation": annotation,
+                                  "OrderingTimestamp": resource.get(
+                                      "resourceDeletionTime", "1970-01-01T00:00:00.000Z"
+                                  ),
+                              }
+                          )
+              except Exception as e:
+                  logger.error(f"Error listing buckets: {e}")
+              return evaluations
+
+  ConfigRuleLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ConfigRuleName}-lambda"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt EncryptionKey.Arn
+
+  ConfigRuleLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ConfigRuleLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: config.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # --- Config Rule ---
+
+  SSECBlockedConfigRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn:
+      - ConfigRuleLambdaPermission
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: This is a custom Config rule for SSE-C detection, not the encrypted-volumes managed rule
+      guard:
+        SuppressedRules:
+          - CONFIG_RULE_FOR_ENCRYPTED_VOLUMES_DISABLED
+    Properties:
+      ConfigRuleName: !Ref ConfigRuleName
+      Description: Checks if SSE-C is blocked on S3 buckets via the bucket-level disable setting. This is NOT the encrypted-volumes managed rule.
+      Scope:
+        ComplianceResourceTypes:
+          - AWS::S3::Bucket
+      Source:
+        Owner: CUSTOM_LAMBDA
+        SourceIdentifier: !GetAtt ConfigRuleLambda.Arn
+        SourceDetails:
+          - EventSource: aws.config
+            MessageType: ConfigurationItemChangeNotification
+          - EventSource: aws.config
+            MessageType: ScheduledNotification
+            MaximumExecutionFrequency: TwentyFour_Hours
+      MaximumExecutionFrequency: TwentyFour_Hours
+
+  # --- SNS Notification ---
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ConfigRuleName}-alerts"
+      KmsMasterKeyId: !Ref EncryptionKey
+
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref NotificationTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # --- EventBridge Rule ---
+
+  ConfigComplianceChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ConfigRuleName}-noncompliant-alert"
+      Description: Routes NON_COMPLIANT findings from the SSE-C Config rule to SNS.
+      EventPattern:
+        source:
+          - aws.config
+        detail-type:
+          - Config Rules Compliance Change
+        detail:
+          configRuleName:
+            - !Ref ConfigRuleName
+          newEvaluationResult:
+            complianceType:
+              - NON_COMPLIANT
+      Targets:
+        - Id: SNSTarget
+          Arn: !Ref NotificationTopic
+
+Outputs:
+  ConfigRuleArn:
+    Description: ARN of the custom Config rule
+    Value: !GetAtt SSECBlockedConfigRule.Arn
+
+  NotificationTopicArn:
+    Description: ARN of the SNS notification topic
+    Value: !Ref NotificationTopic
+
+  LambdaFunctionArn:
+    Description: ARN of the Config rule Lambda
+    Value: !GetAtt ConfigRuleLambda.Arn
+
+  KmsKeyArn:
+    Description: ARN of the KMS key used for encryption
+    Value: !GetAtt EncryptionKey.Arn
